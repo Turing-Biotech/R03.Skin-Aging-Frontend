@@ -65,7 +65,7 @@ jobs:
               assert.match(report.notice, /模拟预测/);
 
               await page.getByRole('button', { name: '本次记录' }).click();
-              await page.getByText('Sample_B', { exact: true }).waitFor();
+              await page.locator('.history-row').getByText('Sample_B', { exact: true }).waitFor();
               await page.getByRole('button', { name: '预测工作台' }).click();
               await page.locator('input[type=file]').setInputFiles({
                 name: 'synthetic.tsv',
@@ -91,6 +91,8 @@ jobs:
         run: |
           node --input-type=module <<'JS'
           import { readFileSync, writeFileSync } from 'node:fs';
+          import { pathToFileURL } from 'node:url';
+          import { chromium } from 'playwright';
 
           const html = readFileSync('dist/index.html', 'utf8');
           const script = /<script type="module"[^>]*src="([^"]+)"[^>]*><\/script>/;
@@ -100,6 +102,17 @@ jobs:
             .replace(script, (_, path) => '<script type="module">' + readFileSync('dist' + path, 'utf8').replace(/<\/script/gi, '<\\/script') + '</script>')
             .replace(stylesheet, (_, path) => '<style>' + readFileSync('dist' + path, 'utf8') + '</style>');
           writeFileSync('skinage-preview.html', offline);
+          const browser = await chromium.launch();
+          try {
+            const page = await browser.newPage();
+            await page.goto(pathToFileURL('skinage-preview.html').href);
+            await page.getByRole('button', { name: '载入示例数据' }).click();
+            await page.getByRole('button', { name: '生成模拟结果' }).click();
+            await page.getByRole('heading', { name: '示意分析已完成' }).waitFor();
+            console.log('Standalone HTML preview passed');
+          } finally {
+            await browser.close();
+          }
           JS
       - uses: actions/upload-artifact@v4
         with:
