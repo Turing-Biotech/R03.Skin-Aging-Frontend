@@ -1,0 +1,108 @@
+name: Verify SkinAge demo
+
+on:
+  push:
+    branches: [solidjs-preview]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build the Vite app
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+      - name: Verify desktop and mobile flows
+        run: |
+          npm install --no-save --no-package-lock --no-audit --no-fund playwright@1.58.2
+          npx playwright install --with-deps chromium
+          npm run preview -- --host 127.0.0.1 --port 4173 --strictPort > "$RUNNER_TEMP/skinage-vite.log" 2>&1 &
+          trap 'kill $(jobs -pr) 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 30); do
+            if curl --silent --fail http://127.0.0.1:4173/ > /dev/null; then break; fi
+            sleep 1
+          done
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFile } from 'node:fs/promises';
+          import { chromium, devices } from 'playwright';
+
+          const browser = await chromium.launch();
+          try {
+            for (const [label, options, columns] of [
+              ['desktop', { viewport: { width: 1440, height: 960 } }, 2],
+              ['mobile', devices['iPhone 13'], 1],
+            ]) {
+              const context = await browser.newContext(options);
+              const page = await context.newPage();
+              const errors = [];
+              page.on('pageerror', error => errors.push(error.message));
+              await page.goto('http://127.0.0.1:4173/');
+              await page.getByRole('heading', { name: '探索肌肤的微生物年龄' }).waitFor();
+              const actualColumns = await page.locator('.workspace').evaluate(element => getComputedStyle(element).gridTemplateColumns.split(' ').length);
+              assert.equal(actualColumns, columns);
+
+              await page.getByRole('button', { name: '载入示例数据' }).click();
+              const sample = page.getByRole('combobox', { name: '分析样本' });
+              await sample.selectOption('Sample_B');
+              await page.getByRole('button', { name: '生成模拟结果' }).click();
+              await page.getByRole('heading', { name: '示意分析已完成' }).waitFor();
+              assert.match(await page.locator('.result-text').innerText(), /模拟预测[\s\S]*Sample_B/);
+              const downloadPromise = page.waitForEvent('download');
+              await page.getByRole('button', { name: '导出结果 JSON' }).click();
+              const download = await downloadPromise;
+              const report = JSON.parse(await readFile(await download.path(), 'utf8'));
+              assert.equal(report.sample_id, 'Sample_B');
+              assert.equal(report.mode, 'demo');
+              assert.match(report.notice, /模拟预测/);
+
+              await page.getByRole('button', { name: '本次记录' }).click();
+              await page.getByText('Sample_B', { exact: true }).waitFor();
+              await page.getByRole('button', { name: '预测工作台' }).click();
+              await page.locator('input[type=file]').setInputFiles({
+                name: 'synthetic.tsv',
+                mimeType: 'text/tab-separated-values',
+                buffer: Buffer.from('Sample_ID\tOTU_001\tOTU_002\tactual_age\nQA_1\t8\t2\t32\nQA_2\t3\t7\t42\n'),
+              });
+              await page.getByText('synthetic.tsv', { exact: true }).waitFor();
+              assert.equal(await sample.inputValue(), 'QA_1');
+              assert.equal(await page.getByRole('spinbutton', { name: '实际年龄（可选）' }).inputValue(), '32');
+              await page.getByRole('button', { name: '生成模拟结果' }).click();
+              assert.match(await page.locator('.result-text').innerText(), /QA_1/);
+              const noPageOverflow = await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth);
+              assert.ok(noPageOverflow, label + ' has horizontal page overflow');
+              assert.deepEqual(errors, []);
+              console.log(label + ': layout, sample switching, simulated prediction, export, history, and TSV upload passed');
+              await context.close();
+            }
+          } finally {
+            await browser.close();
+          }
+          JS
+      - name: Package the offline preview
+        run: |
+          node --input-type=module <<'JS'
+          import { readFileSync, writeFileSync } from 'node:fs';
+
+          const html = readFileSync('dist/index.html', 'utf8');
+          const script = /<script type="module"[^>]*src="([^"]+)"[^>]*><\/script>/;
+          const stylesheet = /<link rel="stylesheet"[^>]*href="([^"]+)"[^>]*>/;
+          if (!script.test(html) || !stylesheet.test(html)) throw new Error('Vite assets were not found');
+          const offline = html
+            .replace(script, (_, path) => '<script type="module">' + readFileSync('dist' + path, 'utf8').replace(/<\/script/gi, '<\\/script') + '</script>')
+            .replace(stylesheet, (_, path) => '<style>' + readFileSync('dist' + path, 'utf8') + '</style>');
+          writeFileSync('skinage-preview.html', offline);
+          JS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: skinage-offline-preview
+          path: skinage-preview.html
+          retention-days: 7
